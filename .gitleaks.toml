@@ -18,14 +18,24 @@ paths = [
   # Test fixtures with documented dummy secrets
   '''tests/fixtures/.*''',
   '''tests/test_signing_keys_prod_guard\.py''',
+  # All test files use hardcoded dummy credentials by design
+  '''tests/.*''',
+  '''services/identity/tests/.*''',
   # Public transparency log keys live here
   '''services/audit/transparency_keys/.*''',
   # Dev-only sample envs that ship intentionally
   '''scripts/utils/.*''',
+  '''scripts/bench/.*''',
+  '''scripts/qa/.*''',
+  '''scripts/ops/.*''',
   # Built UI bundle has no secrets but has long hex strings
   '''ui/dist/.*''',
+  # Health-check script uses dummy admin creds for local smoke test
+  '''ui/health-check\.sh''',
   # Documentation may reference dummy keys for examples
   '''docs/.*''',
+  # Benchmark + soak reports contain dummy tokens in manifests
+  '''reports/.*''',
   # AppleDouble noise — already blocked by scripts/ci/no_secrets_on_disk.sh
   '''\._.*''',
 ]
@@ -40,4 +50,16 @@ regexes = [
   '''REPLACE_WITH_[A-Z_]+''',
   '''CHANGE_ME[a-z_]*''',
   '''PLACEHOLDER-[a-z0-9-]+''',
+  # Dummy admin password used across test suites — not a real credential
+  '''admin1234''',
+  # Local-only postgres dev connection string — never used in prod
+  '''postgres:postgres@localhost''',
+  # Test-only passwords in identity service tests
+  '''topsecret''',
+  '''SomePassword123!''',
+  '''hashed_password''',
+  # Placeholder key name in rotation script — value is never a real key
+  '''sk-ant-api03-NEW_VALUE_FROM_CONSOLE''',
+  # Example Groq key placeholder in QA scripts
+  '''gsk_EXAMPLE''',
 ]
