@@ -68,7 +68,7 @@ server = [
     # Sprint 8 — Aegis MCP server exposes governance tools (evaluate /
     # receipts / verify-chain / blast-radius) to MCP-aware clients
     # (Claude Desktop, Cursor, VS Code).
-    "mcp>=0.5",
+    "mcp>=2.0.0",
     "alembic",
     "tenacity",
     "bcrypt",
