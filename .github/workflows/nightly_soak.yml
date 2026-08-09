@@ -51,7 +51,7 @@ jobs:
           pip install 'locust==2.31.6' httpx structlog
           pip install -e .
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           # Operator: replace with the ARN that `terraform output gha_nightly_role_arn`
           # printed after one-time OIDC bootstrap (docs/runbooks/github_actions_oidc.md).

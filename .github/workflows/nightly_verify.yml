@@ -47,7 +47,7 @@ jobs:
       - name: Install aegis-aevf (PyPI)
         run: pip install --upgrade pip 'aegis-aevf>=1.0.0'
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::628478946931:role/aegis-gha-nightly-soak
           aws-region: ${{ env.AWS_REGION }}
