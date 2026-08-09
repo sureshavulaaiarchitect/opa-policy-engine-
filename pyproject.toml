@@ -75,7 +75,7 @@ server = [
     "prometheus-client",
     "groq",
     "reportlab>=4.0",
-    "livekit-api>=0.8",
+    "livekit-api>=1.2.0",
     # Sprint 9 — SSM/KMS signing-key provider (audit service prod-guard
     # refuses LocalFile when AEGIS_ENV=prod). Required for /receipts/key
     # public-key endpoint and the receipt signing path.
