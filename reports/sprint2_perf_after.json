@@ -1,0 +1,27 @@
+{
+  "status": "deprecated",
+  "superseded_by": "reports/gateway_p95.json",
+  "harness": "scripts/bench/gateway_p95.py",
+  "note": "This file was created during Sprint 2 but never populated — `after` was null. Sprint 0 (2026-06-12) replaces it with a runnable harness whose output lands in `reports/gateway_p95.json` and is quoted as the single canonical p95 number in the README and the GitBook. Do not cite this file.",
+  "targets": {
+    "execute_valid": {
+      "p99_ms": 250
+    }
+  },
+  "before": {
+    "execute_valid": {
+      "p99_ms": 2300
+    }
+  },
+  "after": {
+    "execute_valid": {
+      "p99_ms": null
+    }
+  },
+  "invariant_checks": {
+    "audit_chain_integrous": null,
+    "reconciliation_status": null,
+    "behavior_consult_skipped_rate": null,
+    "no_unexpected_status_202": null
+  }
+}

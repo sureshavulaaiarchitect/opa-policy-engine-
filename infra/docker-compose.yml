@@ -1,0 +1,1044 @@
+services:
+  # ─────────────────────────────────────────
+  # DATABASE
+  # ─────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine@sha256:36d089cd37838927a34708483301d8c227ee7d6cf4b64d96006c1d36ec0ff5f6
+    container_name: acp_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-acp}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+      - ./postgres/primary.conf:/etc/postgresql/postgresql.conf
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # postgres_replica removed in sprint-2 (2026-05-29).
+  # The container was a hot standby that no application code ever read from
+  # (grep -rn "READ_DATABASE_URL\|_replica" services/ returned zero hits).
+  # Production HA is delegated to AWS RDS Multi-AZ failover. Self-host
+  # operators who want read-replica traffic offload should re-introduce
+  # the replica AND wire READ_DATABASE_URL into the services that need it
+  # (good candidates: services/audit/compliance.py PDF generation).
+
+  # ─────────────────────────────────────────
+  # PGBouncer (Production-Ready Config)
+  # ─────────────────────────────────────────
+  pgbouncer:
+    # U12 2026-06-17 — pinned (was edoburu/pgbouncer:latest). Floating tag
+    # means upstream pgbouncer/alpine bumps could land via `docker compose
+    # pull` and break the userlist/pgbouncer.ini contract silently.
+    # D1/D2 closure 2026-06-18: real tag + arm64-compatible variant.
+    # TODO pin: 2026-Q3 — revisit and bump to current stable.
+    image: edoburu/pgbouncer:v1.23.1-p3@sha256:174221d3e4bef4bd4f1e7d9c624e0107cd21f42112a8ac07f619dd081e78d313
+    container_name: acp_pgbouncer
+    # Using mounted config for production reliability
+    volumes:
+      - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports:
+      - "127.0.0.1:6432:6432"
+    restart: unless-stopped
+    healthcheck:
+      # nc -z is more reliable for pgbouncer health checks
+      test: ["CMD", "nc", "-z", "127.0.0.1", "6432"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────
+  # REDIS
+  # ─────────────────────────────────────────
+  redis:
+    image: redis:7-alpine@sha256:084f4bcb3fedf990ba43d26774f58ed4697a2c044156544ac4717934ad1d57c8
+    container_name: acp_redis
+    # AS-2 FIX: Enable AOF persistence so audit chain heads survive restarts
+    command: redis-server --appendonly yes --appendfsync everysec --save 60 1000
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────────────────────
+  # OPA (Distributed Policy Architecture)
+  # ─────────────────────────────────────────
+  bundle-server:
+    image: python:3.11-slim@sha256:11fbbde301e357effc172532adeccb017877be3ddda77db1511d42f292c97047
+    container_name: acp_bundle_server
+    working_dir: /app
+    volumes:
+      - ../services/policy/policies:/policies:ro
+    command: >
+      sh -c "mkdir -p /tmp/bundle && 
+             tar -czf /tmp/bundle/bundle.tar.gz -C /policies . &&
+             cd /tmp/bundle &&
+             python -m http.server 8182"
+    ports:
+      - "127.0.0.1:8182:8182"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8182/bundle.tar.gz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  opa:
+    # debug image ships busybox (wget) — required for healthcheck in distroless-based builds
+    # U12 2026-06-17 — pinned (was openpolicyagent/opa:latest-debug).
+    # Floating tag pulls would silently swap rego semantics across minor
+    # OPA versions. 0.69.0 is the current stable line.
+    # D1/D2 closure 2026-06-18: real tag + arm64-compatible variant.
+    # TODO pin: 2026-Q3 — revisit and bump to current stable.
+    image: openpolicyagent/opa:1.17.1-debug@sha256:aae3b0301311232d975f5b696b994c234893ec239c109e3a128682b0ed487267
+
+    container_name: acp_opa
+    ports:
+      - "127.0.0.1:8181:8181"
+    environment:
+      - GOMAXPROCS=2
+    volumes:
+      - ./opa-config.yaml:/opa-config.yaml:ro
+      # P0-2 fix 2026-06-21 — loaded as a regular policy at startup; OPA's
+      # `--authorization=basic` then queries data.system.authz.allow on every
+      # request and 403s anything not explicitly allowed. Blocks PUT /v1/policies/*
+      # which was the policy-bypass attack vector.
+      - ./system-authz.rego:/system-authz.rego:ro
+    command:
+      - "run"
+      - "--server"
+      - "--addr=0.0.0.0:8181"
+      - "--config-file=/opa-config.yaml"
+      - "--authorization=basic"
+      - "--log-level=info"
+      - "/system-authz.rego"
+    depends_on:
+      bundle-server:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8181/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ─────────────────────────────────────────
+  # DISTRIBUTED BRAIN LAYER
+  # ─────────────────────────────────────────
+  behavior:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_behavior
+    user: "999:999"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://behavior_user:${BEHAVIOR_DB_PASSWORD:-behavior_prod_pwd}@pgbouncer:6432/acp_behavior
+    ports:
+      - "127.0.0.1:8007:8000"
+    # 2026-05-13 (Run-3): Run-2 reported behavior_service_unavailable as a
+    # dominant fallback reason at 47 r/s. The decision engine times out and
+    # falls back to risk=0.5 (anomaly detection effectively off). Bumping to
+    # 4 uvicorn workers gives the service ~4x headroom on a single container
+    # without horizontal scale — the BEHAVIOR_FAIL_CLOSED_TOTAL counter is
+    # the alertable signal for when this still isn't enough.
+    # 2026-06-21: 4 workers × ~110MB anon-rss + parent overhead pushed past
+    # the prior 256M cgroup limit on fresh hosts; OOM killer was cycling
+    # the container every ~30s. 512M leaves comfortable headroom.
+    command: uvicorn services.behavior.main:app --host 0.0.0.0 --port 8000 --workers 4
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+
+  # NOTE: sdk/intelligence and services/learning are imported as Python
+  # modules by services/behavior/service.py — their source dirs MUST stay.
+  # The standalone HTTP servers previously exposed on :8008 and :8009 each had
+  # one trivial route with no external callers, so they were removed (2026-05-14).
+
+  insight:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_insight
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8011:8000"
+    environment:
+      - AUDIT_SERVICE_URL=http://audit:8000
+    command: uvicorn services.insight.main:app --host 0.0.0.0 --port 8000
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: on-failure
+
+  insight_worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_insight_worker
+    user: "999:999"
+    env_file:
+      - .env
+    command: python -m services.insight.worker
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      # Heartbeat probe — the worker SETEX's the key on every loop iteration
+      # with a 90-second TTL. A stuck loop never refreshes it; healthcheck
+      # flips unhealthy and docker compose restarts the container.
+      test:
+        - "CMD-SHELL"
+        - "python -c \"import os,sys,redis; r=redis.from_url(os.environ['REDIS_URL']); sys.exit(0 if r.exists('acp:worker:heartbeat:insight_worker') else 1)\""
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ─────────────────────────────────────────
+  # MICROSERVICES
+  # ─────────────────────────────────────────
+
+  registry:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_registry
+    user: "999:999"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://registry_user:${REGISTRY_DB_PASSWORD:-registry_prod_pwd}@pgbouncer:6432/acp_registry
+      - AUDIT_SERVICE_URL=http://audit:8000
+      # Sprint 2 wizard mints acp_... keys via the API service. Without
+      # this var the registry container falls back to the localhost:8005
+      # default from sdk/common/config.py and the connect attempt dies,
+      # surfacing as a 500 on POST /agents/wizard. Same hostname the
+      # gateway uses below.
+      - API_SERVICE_URL=http://api:8000
+    ports:
+      - "127.0.0.1:8001:8000"
+    command: >
+      sh -c "cd /app/services/registry && alembic upgrade head &&
+             cd /app && uvicorn services.registry.main:app --host 0.0.0.0 --port 8000 --workers 2"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  identity:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_identity
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8002:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://identity_user:${IDENTITY_DB_PASSWORD:-identity_prod_pwd}@pgbouncer:6432/acp_identity
+      - REDIS_CLUSTER_ENABLED=false
+      # DU-6 FIX: JWT_SECRET_KEY MUST be set in env — no weak fallback
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      - REGISTRY_SERVICE_URL=http://registry:8000
+    command: >
+      sh -c "cd /app/services/identity && alembic upgrade head &&
+             cd /app && uvicorn services.identity.main:app --host 0.0.0.0 --port 8000 --workers 2"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      registry:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  policy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_policy
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8003:8000"
+    volumes:
+      - ../services/policy:/app/services/policy
+      # Sprint 1 2026-06-15 — single source of truth for security signals;
+      # the policy fast path's evaluate_full doesn't import it directly,
+      # but risk_pipeline.py (imported in-process) does, and any future
+      # security-related code in services/policy will too.
+      - ../services/security:/app/services/security
+      - ../sdk:/app/sdk
+    environment:
+      - OPA_URL=http://opa:8181
+      - REGISTRY_SERVICE_URL=http://registry:8000
+      - AUDIT_SERVICE_URL=http://audit:8000
+      # DU-6 FIX: no weak fallback
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: uvicorn services.policy.main:app --host 0.0.0.0 --port 8000 --workers 2
+    depends_on:
+      opa:
+        condition: service_healthy
+      registry:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  audit:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_audit
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8004:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://audit_user:${AUDIT_DB_PASSWORD:-audit_prod_pwd}@pgbouncer:6432/acp_audit
+      - REDIS_CLUSTER_ENABLED=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      # ed25519 signing key for cryptographic execution receipts.
+      # Generated on first boot if absent; persisted on the audit_keys volume.
+      - RECEIPT_SIGNING_KEY_PATH=/data/keys/receipt-signing.pem
+      # The audit outbox worker POSTs pending_usage_events to the usage
+      # service. Without this env var settings.USAGE_SERVICE_URL falls
+      # back to the dev default http://localhost:8006 — inside the audit
+      # container that's unreachable, every outbox attempt hits ConnectError,
+      # and the retry counter grows unbounded (saw ~157k retries / 19 min
+      # on prod-ha 2026-06-13). Same shape as the sprint-8 BEHAVIOR_SERVICE_URL
+      # fix on the gateway.
+      - USAGE_SERVICE_URL=http://usage:8000
+      # shadow_router.py POSTs promoted policies to /policy/upload. Without
+      # this the default http://localhost:8003 is used and the promote
+      # action hangs.
+      - POLICY_SERVICE_URL=http://policy:8000
+    command: >
+      sh -c "cd /app/services/audit && alembic upgrade head &&
+             cd /app && uvicorn services.audit.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+      - audit_keys:/data/keys
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_api
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8005:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://api_user:${API_DB_PASSWORD:-api_prod_pwd}@pgbouncer:6432/acp_api
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: >
+      sh -c "cd /app/services/api && alembic upgrade head &&
+             cd /app && uvicorn services.api.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  usage:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_usage
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8006:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://usage_user:${USAGE_DB_PASSWORD:-usage_prod_pwd}@pgbouncer:6432/acp_usage
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      - AUDIT_SERVICE_URL=http://audit:8000
+    command: >
+      sh -c "cd /app/services/usage && alembic upgrade head &&
+             cd /app && uvicorn services.usage.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_gateway
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      # M5 fix (31.anaysis.md): bind to loopback. ALB TG only targets
+      # port 5173 (UI/nginx) — 8000 has no external caller, so any
+      # 0.0.0.0 bind was pure attack surface (SSM tunnel bypass of ALB+WAF).
+      - "127.0.0.1:8000:8000"
+    environment:
+      - IDENTITY_SERVICE_URL=http://identity:8000
+      - POLICY_SERVICE_URL=http://policy:8000
+      - AUDIT_SERVICE_URL=http://audit:8000
+      - REGISTRY_SERVICE_URL=http://registry:8000
+      - API_SERVICE_URL=http://api:8000
+      - USAGE_SERVICE_URL=http://usage:8000
+      - DECISION_SERVICE_URL=http://decision:8000
+      - FORENSICS_SERVICE_URL=http://forensics:8000
+      - INSIGHT_SERVICE_URL=http://insight:8000
+      - IDENTITY_GRAPH_SERVICE_URL=http://identity_graph:8000
+      - FLIGHT_RECORDER_SERVICE_URL=http://flight_recorder:8000
+      - AUTONOMY_SERVICE_URL=http://autonomy:8000
+      # sprint-8 fix: gateway was missing BEHAVIOR_SERVICE_URL so /system/health
+      # fell back to the localhost:8007 default, returning "Unreachable" for
+      # behavior in the UI service grid even though the container was healthy.
+      - BEHAVIOR_SERVICE_URL=http://behavior:8000
+      - REDIS_CLUSTER_ENABLED=false
+      # Sprint S2 — Slack OAuth Connect button needs both client id +
+      # secret. Pulled from .env via env_file above; redirect URI MUST
+      # match the manifest at infra/slack/manifest.yml and the
+      # PUBLIC_BASE_URL below.
+      - SLACK_OAUTH_CLIENT_ID=${SLACK_OAUTH_CLIENT_ID:-}
+      - SLACK_OAUTH_CLIENT_SECRET=${SLACK_OAUTH_CLIENT_SECRET:-}
+      # Sprint S2/S4 — public-facing + internal-self-call gateway URLs.
+      # PUBLIC_BASE_URL is what Slack redirects browsers back to.
+      # INTERNAL_GATEWAY_URL is the in-network DNS name the gateway uses
+      # to call its own /execute pipeline (Sprint S4 demo spawn-workspace).
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:8000}
+      - INTERNAL_GATEWAY_URL=${INTERNAL_GATEWAY_URL:-http://gateway:8000}
+      # M3 closure 2026-06-18: hide /openapi.json + /docs + /redoc in prod
+      # so anonymous attackers can't enumerate 246 paths.
+      - ENVIRONMENT=production
+      # P0-2 FIX: no weak fallback — JWT_SECRET_KEY MUST be set and must match identity service
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      # shadow_eval_hook.py is the ONLY DB consumer in the gateway and it
+      # reads shadow_policies / writes shadow_decisions, both of which live
+      # in acp_audit. Without this override the engine inherits the host
+      # .env DATABASE_URL (which points at the legacy `acp` database) and
+      # every shadow lookup blows up with `relation "shadow_policies" does
+      # not exist`. Pin to acp_audit so the shadow feature actually works.
+      - DATABASE_URL=postgresql+asyncpg://audit_user:${AUDIT_DB_PASSWORD:-audit_prod_pwd}@pgbouncer:6432/acp_audit
+    # 2 workers, not 4: prod-ha gateway memory limit is 768M (see
+    # docker-compose.aws.yml), so 4 workers got ~192M each and OOM-killed
+    # under real load. 2 workers × ~384M each is comfortable for FastAPI
+    # and still gives ~50 RPS headroom for the 20-user infra.
+    command: uvicorn services.gateway.main:app --host 0.0.0.0 --port 8000 --workers 2
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    # U12 2026-06-17 — service_started→service_healthy on all 6 deps so the
+    # gateway waits for downstream /health to flip green before accepting
+    # traffic. Half-booted deps were silently breaking the request fan-out
+    # during cold start. All 6 services already declare healthcheck blocks
+    # (identity, policy, audit, api, usage, decision).
+    depends_on:
+      identity:
+        condition: service_healthy
+      policy:
+        condition: service_healthy
+      audit:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+      usage:
+        condition: service_healthy
+      decision:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "768M"
+          cpus: "1.0"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # NEW: Decision service — orchestration engine for policy, behavior, and kill-switch
+  decision:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_decision
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8010:8000"
+    volumes:
+      - ../services/decision:/app/services/decision
+      # Sprint 1 — registry import safety; see policy block above.
+      - ../services/security:/app/services/security
+      - ../sdk:/app/sdk
+    environment:
+      # Reads AuditLog for /decision/history; CostEngine uses Redis only
+      - DATABASE_URL=postgresql+asyncpg://audit_user:${AUDIT_DB_PASSWORD:-audit_prod_pwd}@pgbouncer:6432/acp_audit
+      - AUDIT_SERVICE_URL=http://audit:8000
+      - REGISTRY_SERVICE_URL=http://registry:8000
+      - POLICY_SERVICE_URL=http://policy:8000
+      - BEHAVIOR_SERVICE_URL=http://behavior:8000
+      - USAGE_SERVICE_URL=http://usage:8000
+      - REDIS_CLUSTER_ENABLED=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: uvicorn services.decision.main:app --host 0.0.0.0 --port 8000 --workers 4
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "512M"
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # NEW: Forensics service — replay and investigation from audit logs
+  forensics:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_forensics
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8012:8000"
+    environment:
+      # Reads AuditLog for replay and investigation
+      - DATABASE_URL=postgresql+asyncpg://audit_user:${AUDIT_DB_PASSWORD:-audit_prod_pwd}@pgbouncer:6432/acp_audit
+      - AUDIT_SERVICE_URL=http://audit:8000
+      - REDIS_CLUSTER_ENABLED=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: uvicorn services.forensics.main:app --host 0.0.0.0 --port 8000 --workers 2
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      audit:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # ATF v3.2 §5.1 MCP proxy — sits between the agent runtime and a
+  # downstream MCP server. Every tools/call passes through the Aegis
+  # policy Gate before it reaches the downstream. MCP_GATE_DOWNSTREAM_URL
+  # is per-deployment (one gate per downstream server); blank disables
+  # the service (returns 503 on any tools/call — never silently forwards).
+  mcp_gate:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_mcp_gate
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8018:8000"
+    environment:
+      - REDIS_CLUSTER_ENABLED=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      # Configure this to the customer's real MCP server URL. Blank →
+      # service returns 503 (never forwards without an explicit target).
+      - MCP_GATE_DOWNSTREAM_URL=${MCP_GATE_DOWNSTREAM_URL:-}
+      # ATF §5.1 bearer token — the agent runtime co-located with this
+      # container sends `Authorization: Bearer <this>` on every call.
+      # In production the service refuses to boot without this set.
+      - MCP_GATE_BEARER_TOKEN=${MCP_GATE_BEARER_TOKEN:-}
+      # Optional downstream-side auth — some customers deploy their MCP
+      # server behind an auth proxy that expects a Bearer token. Blank
+      # → no Authorization sent (trusted-network deployments).
+      - MCP_GATE_DOWNSTREAM_BEARER_TOKEN=${MCP_GATE_DOWNSTREAM_BEARER_TOKEN:-}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - POLICY_SERVICE_URL=http://policy:8000
+    command: uvicorn services.mcp_gate.main:app --host 0.0.0.0 --port 8000 --workers 2
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "192M"
+          cpus: "0.2"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ATF v3.2 §6 Execution Witness — sidecar-shaped service. Ships without
+  # eBPF probes in this compose (they're host-side infra); the /observations
+  # endpoint accepts probe-shaped events from any source and the verdict
+  # engine emits signed attestations.
+  witness:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_witness
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8017:8000"
+    environment:
+      - REDIS_CLUSTER_ENABLED=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      # Deterministic per-node witness identity — real deployments mint
+      # per-pod SPIFFE SVIDs; the dev default keeps signature verification
+      # stable across restarts.
+      - WITNESS_ID=${WITNESS_ID:-spiffe://local/witness/compose-0}
+      # Signing key persistence — the signer refuses to boot in prod
+      # without a stable key source (ephemeral key = fingerprint churn
+      # = verifier failures). PEM env var wins if set; otherwise the
+      # signer reads/writes /data/keys/witness-signing.pem on the volume.
+      - WITNESS_SIGNING_KEY_PEM=${WITNESS_SIGNING_KEY_PEM:-}
+      - WITNESS_SIGNING_KEY_PATH=/data/keys/witness-signing.pem
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+    command: uvicorn services.witness.main:app --host 0.0.0.0 --port 8000 --workers 1
+    volumes:
+      - witness_keys:/data/keys
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "192M"
+          cpus: "0.2"
+    healthcheck:
+      # The /witness/health endpoint sits behind mesh-JWT auth, and Docker's
+      # healthcheck can't mint a mesh token. A `curl -f` returns 22 on the
+      # 403 → container flaps unhealthy every 30s despite being fully alive.
+      # Accepting 200 OR 403 answers the right question (is the app serving
+      # HTTP?) without weakening any real auth surface (2026-07-25).
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/witness/health | grep -qE '^(200|401|403)$'"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ACP UI (React Frontend — nginx reverse-proxies /api to gateway)
+  ui:
+    build:
+      context: ../ui
+      dockerfile: Dockerfile
+      args:
+        # Build-time: empty = use nginx proxy (relative URLs); override for external deployments
+        - VITE_GATEWAY_URL=${VITE_GATEWAY_URL:-}
+    container_name: acp_ui
+    ports:
+      # ponytail: keeping 0.0.0.0 — ALB target group is target_type=instance
+      # on port 5173 (see infra/terraform/modules/alb/main.tf), so it reaches
+      # this container via the EC2 instance's network IP, not the docker
+      # bridge. ALB SG already restricts ingress to alb_sg only. Loopback
+      # bind would break the ALB health check (M5 in 31.anaysis.md — UI
+      # left as-is, gateway moved to 127.0.0.1).
+      - "5173:80"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "128M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ─────────────────────────────────────────
+  # RUNTIME TRUST INFRASTRUCTURE (2026-05-13)
+  # ─────────────────────────────────────────
+  identity_graph:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_identity_graph
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8013:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://identity_graph_user:${IDENTITY_GRAPH_DB_PASSWORD:-identity_graph_prod_pwd}@pgbouncer:6432/acp_identity_graph
+      - REDIS_CLUSTER_ENABLED=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: >
+      sh -c "cd /app/services/identity_graph && alembic upgrade head &&
+             cd /app && uvicorn services.identity_graph.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  flight_recorder:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_flight_recorder
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8014:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://flight_recorder_user:${FLIGHT_RECORDER_DB_PASSWORD:-flight_recorder_prod_pwd}@pgbouncer:6432/acp_flight_recorder
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: >
+      sh -c "cd /app/services/flight_recorder && alembic upgrade head &&
+             cd /app && uvicorn services.flight_recorder.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  autonomy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: acp_autonomy
+    user: "999:999"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8015:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://autonomy_user:${AUTONOMY_DB_PASSWORD:-autonomy_prod_pwd}@pgbouncer:6432/acp_autonomy
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+    command: >
+      sh -c "cd /app/services/autonomy && alembic upgrade head &&
+             cd /app && uvicorn services.autonomy.main:app --host 0.0.0.0 --port 8000"
+    volumes:
+      - ../services:/app/services:ro
+      - ../sdk:/app/sdk:ro
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    restart: on-failure
+    deploy:
+      resources:
+        limits:
+          memory: "256M"
+          cpus: "0.25"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  # groq_worker removed in sprint-3.3 (2026-05-29).
+  # Its own docstring declared "Identical semantics to services.insight.worker
+  # — kept as an alternative deployment target." Running both burned ~2× the
+  # Groq API budget and gave operators no signal which one's metrics to look
+  # at. `insight_worker` is the canonical consumer of `acp:groq_queue`.
+
+  # ─────────────────────────────────────────
+  # OBSERVABILITY STACK (2026-05-14)
+  # Prometheus scrapes /metrics from every ACP service; Grafana provisions
+  # the operator dashboards. Both run locally; in production these are
+  # replaced with managed equivalents (e.g. AWS Managed Grafana).
+  # ─────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.55.1@sha256:f4def6b3b61109a6eeea59945d578bb7e926c36cb0e036a23e3ceb8b6de024ad
+    container_name: acp_prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus-rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus_data:/prometheus
+    environment:
+      # N11 fix (2026-06-21) — dedicated /metrics scrape secret read by
+      # prometheus.yml via `secrets:` env-var substitution. Independent
+      # of INTERNAL_SECRET so a mesh-secret leak cannot scrape tenant
+      # gauges. Must be exported in `.env` before `docker compose up`.
+      - PROMETHEUS_SCRAPE_SECRET=${PROMETHEUS_SCRAPE_SECRET:-}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+      # Allow env-var substitution in the scrape config so the dedicated
+      # PROMETHEUS_SCRAPE_SECRET env var lands in the X-Prometheus-Secret
+      # header without committing the secret to the YAML file.
+      - --enable-feature=expand-external-labels
+    depends_on:
+      alertmanager:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0@sha256:2fbdd4c66d91e740fe3fd462d8f52fc3d305a5b403bab3a58feb62be237a84fb
+    container_name: acp_alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    environment:
+      # Read by entrypoint below to write secret files mounted as tmpfs.
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - PAGERDUTY_ROUTING_KEY=${PAGERDUTY_ROUTING_KEY:-}
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    # Write secrets to ephemeral files for slack_api_url_file / routing_key_file.
+    # Empty env vars produce empty files; alertmanager logs delivery errors but
+    # continues running. Operators populate SLACK_WEBHOOK_URL + PAGERDUTY_ROUTING_KEY
+    # in `.env` to activate routing.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        printf '%s' "$$SLACK_WEBHOOK_URL"      > /etc/alertmanager/slack_webhook_url
+        printf '%s' "$$PAGERDUTY_ROUTING_KEY"  > /etc/alertmanager/pagerduty_routing_key
+        chmod 600 /etc/alertmanager/slack_webhook_url /etc/alertmanager/pagerduty_routing_key
+        exec /bin/alertmanager \
+          --config.file=/etc/alertmanager/alertmanager.yml \
+          --storage.path=/alertmanager \
+          --web.external-url=http://localhost:9093
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9093/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  grafana:
+    image: grafana/grafana:11.3.0@sha256:93bcb52aa68c86c86b03c9175584fced4e4627ce22000006272e8c5b4e7db151
+    container_name: acp_grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # H15 fix (31.anaysis.md): anonymous viewer role was leaking every
+      # dashboard (customer names, latency, decisions) to any unauth
+      # caller who reached :3000. Grafana is now admin-login-only.
+      # TODO: wire Grafana OAuth to Clerk/SSO per 31.anaysis.md H15.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./grafana-dashboards-provider.yml:/etc/grafana/provisioning/dashboards/provider.yml:ro
+      - ./grafana-dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.57@sha256:84d2b9664cea496af47fb58077319b55569542804884041a87b175475e183628
+    container_name: acp_jaeger
+    ports:
+      - "127.0.0.1:16686:16686"   # Jaeger UI
+      - "127.0.0.1:4317:4317"     # OTLP gRPC
+      - "127.0.0.1:4318:4318"     # OTLP HTTP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://localhost:16686/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  alertmanager_data:
+  audit_keys:
+  witness_keys:
+
+networks:
+  acp_network:
+    driver: bridge
+
+

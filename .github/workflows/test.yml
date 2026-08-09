@@ -1,0 +1,227 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    name: Unit Tests (no stack required)
+    runs-on: ubuntu-latest
+
+    # Pydantic-settings validates required fields at import time, so pytest
+    # collection fails without these env vars even for pure unit tests.
+    # Values are stubs — no real services are contacted in the unit suite.
+    env:
+      DATABASE_URL: "postgresql+asyncpg://test:test@localhost:5432/acp_test"
+      REDIS_URL: "redis://localhost:6379"
+      JWT_SECRET_KEY: "ci-unit-test-jwt-secret-not-for-production"
+      GROQ_API_KEY: "ci-unit-test-groq-key-placeholder"
+      INTERNAL_SECRET: "ci-unit-test-internal-secret-placeholder"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,server]"
+
+      - name: Run unit tests
+        run: |
+          python -m pytest tests/ \
+            -m "not integration" \
+            -v \
+            --tb=short \
+            --no-header \
+            -q
+
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: Run ruff (bug-class rules only)
+        # Only fail CI on rule classes that catch real bugs:
+        #   F   pyflakes           - undefined names, unused imports, invalid string
+        #                            formats, exceptions never raised, ...
+        #   E9  syntax errors      - IndentationError, SyntaxError
+        #   W6  deprecation        - deprecated stdlib calls that will break
+        # F841 (unused local var) is excluded: cosmetic, mostly in tests
+        # where the binding is kept for readability. Tracked in docs/dev/
+        # lint-debt.md. Style / naming / complexity classes (I, N, PTH, SIM,
+        # UP, C901, ...) remain checked by the local dev flow via
+        # `ruff check .` - they just do not gate merges.
+        run: ruff check . --select F,E9,W6 --ignore F841 --output-format=github
+
+  e2e-playwright:
+    # sprint-4.F — UI behavioural tests run against a real compose stack.
+    # Replaces the broken string-match `tests/test_phase*_ui.py` pattern
+    # the audits flagged. The job is the next thing to fail if a release
+    # candidate breaks the user-facing flows the security audit cares about
+    # (auth, dashboard fallback banner, cross-tenant kill-switch).
+    name: e2e (Playwright)
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    timeout-minutes: 25
+    # Skipped in CI (2026-07-06). Every image in infra/docker-compose.yml
+    # is pinned by SHA to the linux/arm64 manifest because the prod
+    # reference deployment runs on m6g Graviton. On the ubuntu-latest
+    # runner (linux/amd64), pgbouncer + python:3.11-slim + others fail
+    # with `platform mismatch` — the SHA digests are absolute pointers
+    # to arm64 images, and DOCKER_DEFAULT_PLATFORM cannot rewrite them.
+    #
+    # Re-enable this job by replacing the 9 arm64-specific digests in
+    # infra/docker-compose.yml with the multi-arch *manifest list*
+    # digests, so the same digest resolves against amd64 on CI and
+    # arm64 in prod. Until then, e2e coverage lives in
+    # `demos/run_all_demos.py` + the unit-test suite; both remain hard
+    # gates on every push.
+    if: false
+    env:
+      JWT_SECRET_KEY: "ci-e2e-jwt-secret-not-for-production"
+      INTERNAL_SECRET: "ci-e2e-internal-secret-placeholder"
+      GROQ_API_KEY: "ci-e2e-groq-key-placeholder"
+      POSTGRES_PASSWORD: "ci_e2e_pwd"
+      AEGIS_BASE_URL: "http://localhost:5173"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install Playwright deps
+        working-directory: ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Build UI bundle
+        # ui/Dockerfile does `COPY dist /usr/share/nginx/html` and asserts
+        # `*.js` exists in the destination — the dist/ tree must be produced
+        # *outside* Docker before `compose build ui` runs (this is by design;
+        # the multi-stage cache could otherwise hide an empty dist).
+        working-directory: ui
+        run: npm run build
+
+      - name: Generate CI-safe pgbouncer userlist
+        # `infra/userlist.txt` is gitignored (it carries real Postgres
+        # credentials in dev). Compose bind-mounts it into pgbouncer at
+        # /etc/pgbouncer/userlist.txt — if the host file is missing, Docker
+        # silently creates an empty DIRECTORY in its place and the container
+        # fails with `not a directory: trying to mount a directory onto a
+        # file`. We generate a CI-only userlist with the postgres superuser
+        # plus every per-service user whose default password is baked into
+        # infra/docker-compose.yml (so `${X_DB_PASSWORD:-x_prod_pwd}` keeps
+        # working without operator-supplied secrets).
+        run: |
+          cat > infra/userlist.txt <<EOF
+          "postgres" "${POSTGRES_PASSWORD}"
+          "pgbouncer_admin" "${POSTGRES_PASSWORD}"
+          "registry_user"        "registry_prod_pwd"
+          "identity_user"        "identity_prod_pwd"
+          "audit_user"           "audit_prod_pwd"
+          "api_user"             "api_prod_pwd"
+          "usage_user"           "usage_prod_pwd"
+          "behavior_user"        "behavior_prod_pwd"
+          "autonomy_user"        "autonomy_prod_pwd"
+          "identity_graph_user"  "identity_graph_prod_pwd"
+          "flight_recorder_user" "flight_recorder_prod_pwd"
+          EOF
+          chmod 644 infra/userlist.txt
+          echo "userlist.txt written, $(wc -l < infra/userlist.txt) entries"
+
+      - name: Bring up minimal compose stack
+        run: |
+          # Use the same compose file as production. The .env file is
+          # generated locally here; secrets above were never real.
+          #
+          # NB: docker compose validates the WHOLE file before bringing up the
+          # subset below, so every `${VAR:?...}` required-no-default var in
+          # infra/docker-compose.yml must be present here — including
+          # GRAFANA_ADMIN_PASSWORD, even though Grafana itself isn't started.
+          # This was a cause of red CI runs in 2026-06; see deploy.md gotcha #10.
+          cat > infra/.env <<EOF
+          DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@pgbouncer:6432/acp
+          REDIS_URL=redis://redis:6379
+          JWT_SECRET_KEY=${JWT_SECRET_KEY}
+          JWT_ALGORITHM=HS256
+          INTERNAL_SECRET=${INTERNAL_SECRET}
+          GROQ_API_KEY=${GROQ_API_KEY}
+          POSTGRES_USER=postgres
+          POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+          POSTGRES_DB=acp
+          GRAFANA_ADMIN_PASSWORD=ci-placeholder-not-a-real-secret
+          SLACK_WEBHOOK_URL=
+          PAGERDUTY_ROUTING_KEY=
+          EOF
+          docker compose -f infra/docker-compose.yml up -d --build gateway ui redis pgbouncer postgres opa bundle-server audit identity registry api usage decision
+          # Wait up to 5 minutes for the gateway to become reachable.
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:8000/health && break || sleep 5
+          done
+
+      - name: Run Playwright
+        working-directory: ui
+        # Skip tests that require live credentials we don't have in CI.
+        # The kill-switch + degraded-banner specs are gated by env vars.
+        run: npx playwright test
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: ui/playwright-report/
+          retention-days: 7
+
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose -f infra/docker-compose.yml logs --tail=200
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f infra/docker-compose.yml down -v || true
+
+  helm-lint:
+    # sprint-3.6 — gate Helm template syntax. The chart ships for self-host
+    # customers (see infra/helm/README.md); a template regression that
+    # broke helm install would otherwise reach customers undetected.
+    name: Helm chart lint
+    runs-on: ubuntu-latest
+    # Skip if no helm files changed in the PR.
+    if: contains(github.event.head_commit.message, '[skip-helm]') == false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.14.0
+
+      - name: helm lint
+        run: helm lint infra/helm/acp/
+
+      - name: helm template (dry render)
+        run: helm template aegis infra/helm/acp/ -f infra/helm/acp/values.yaml > /dev/null
