@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           # Operator: replace with the ARN that `terraform output gha_nightly_role_arn`
           # printed (same role nightly_soak.yml uses — docs/runbooks/github_actions_oidc.md).

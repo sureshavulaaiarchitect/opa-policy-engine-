@@ -112,7 +112,7 @@ jobs:
           shasum -a 256 "${BUNDLE}" | awk '{print $1}' > "${BUNDLE}.sha256"
           ls -la "${BUNDLE}"*
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           # Operator: replace with the ARN from `terraform output gha_release_role_arn`.
           # Docs at docs/runbooks/github_actions_oidc.md describe the trust
